@@ -4,7 +4,14 @@ import numpy as np
 import json
 import tempfile
 import os
+from pathlib import Path
 from ultralytics import YOLO
+
+REPO_URL = "https://github.com/yohananKaro/vineyard-pruning-CV-project"
+DATASET_URL = "https://data.mendeley.com/datasets/n8cs4ns97p/2"  # original images (Univ. of Extremadura)
+EXAMPLES_DIR = Path(__file__).parent / "examples"
+IMG_EXT = {".jpg", ".jpeg", ".png"}
+VID_EXT = {".mp4", ".mov", ".avi"}
 
 SPUR_CLS  = 2
 TRUNK_CLS = 3
@@ -38,9 +45,15 @@ def get_tip_and_angle(spur_mask, trunk_centroid):
     return tip, cut_angle
 
 
-def process_frame(img_bgr, model):
+def list_examples(exts):
+    if not EXAMPLES_DIR.is_dir():
+        return []
+    return sorted(p for p in EXAMPLES_DIR.iterdir() if p.suffix.lower() in exts)
+
+
+def process_frame(img_bgr, model, conf=0.15):
     h, w = img_bgr.shape[:2]
-    results = model.predict(img_bgr, conf=0.15, iou=0.4, verbose=False)[0]
+    results = model.predict(img_bgr, conf=conf, iou=0.4, verbose=False)[0]
 
     trunk_mask = np.zeros((h, w), dtype=np.uint8)
     spur_list = []
@@ -99,28 +112,71 @@ def process_frame(img_bgr, model):
 
 # --- UI ---
 st.title("Vineyard Pruning Point Detection")
-st.markdown("Upload an image or video of a vineyard ready for pruning.")
+st.markdown(
+    "Finds every **spur** on a vine, marks **where to cut** (red dot) and **at what angle** "
+    "(blue line). Pick one of the example images or upload your own photo or video."
+)
+
+with st.sidebar:
+    st.header("Settings")
+    conf = st.slider("Detection confidence", 0.05, 0.9, 0.15, 0.05,
+                     help="Lower finds more spurs but adds false detections.")
+    st.markdown(
+        "**Legend**  \n"
+        "🟩 trunk / cordon  \n"
+        "🟧 spur  \n"
+        "🔴 pruning point  \n"
+        "🟦 cut direction (number = angle in degrees)"
+    )
+    st.divider()
+    st.header("About")
+    st.markdown(
+        "YOLOv8s-seg instance segmentation + PCA geometry. "
+        "Work in progress, accuracy is limited by the amount of labeled data."
+    )
+    links = [f"[Code and README]({REPO_URL})",
+             f"[Training notebook]({REPO_URL}/blob/main/notebooks/vineyard_pruning_train.ipynb)"]
+    if DATASET_URL:
+        links.append(f"[Original dataset]({DATASET_URL})")
+    st.markdown("  \n".join(links))
 
 model = load_model()
 
 tab_img, tab_vid = st.tabs(["Image", "Video"])
 
 with tab_img:
-    uploaded = st.file_uploader("Upload image", type=["jpg", "jpeg", "png"])
-    if uploaded:
-        file_bytes = np.frombuffer(uploaded.read(), np.uint8)
-        img_bgr = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+    examples = list_examples(IMG_EXT)
+    sources = (["Example image"] if examples else []) + ["Upload my own"]
+    source = st.radio("Image source", sources, horizontal=True, key="img_source")
 
+    img_bgr = None
+    if source == "Example image":
+        names = [p.name for p in examples]
+        per_row = 4
+        for r in range(0, len(examples), per_row):
+            cols = st.columns(per_row)
+            for col, p in zip(cols, examples[r:r + per_row]):
+                col.image(str(p), caption=p.stem)
+        choice = st.selectbox("Choose an example", names)
+        img_bgr = cv2.imread(str(EXAMPLES_DIR / choice))
+    else:
+        uploaded = st.file_uploader("Upload image", type=["jpg", "jpeg", "png"])
+        if uploaded:
+            file_bytes = np.frombuffer(uploaded.read(), np.uint8)
+            img_bgr = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+
+    if img_bgr is not None:
         with st.spinner("Detecting..."):
-            out_rgb, data, detected = process_frame(img_bgr, model)
-
-        st.caption(f"Model classes: {model.names} | Detected: {detected}")
+            out_rgb, data, detected = process_frame(img_bgr, model, conf)
 
         col1, col2 = st.columns(2)
         with col1:
             st.image(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB), caption="Original")
         with col2:
-            st.image(out_rgb, caption=f"Result — {len(data)} pruning points")
+            st.image(out_rgb, caption=f"Result: {len(data)} pruning points")
+
+        counts = {n: detected.count(n) for n in sorted(set(detected))}
+        st.caption("Detected objects: " + (", ".join(f"{n} × {c}" for n, c in counts.items()) or "none"))
 
         if data:
             json_str = json.dumps(data, indent=2, default=lambda x: int(x))
@@ -128,16 +184,29 @@ with tab_img:
             with st.expander("View JSON"):
                 st.code(json_str, language="json")
         else:
-            st.warning("No spurs detected. Check model classes above.")
+            st.warning("No spurs detected. Try lowering the confidence in the sidebar.")
 
 with tab_vid:
-    uploaded_vid = st.file_uploader("Upload video", type=["mp4", "mov", "avi"])
-    if uploaded_vid:
-        tfile = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-        tfile.write(uploaded_vid.read())
-        tfile.close()
+    vid_examples = list_examples(VID_EXT)
+    vid_path, tmp_in = None, None
+    if vid_examples:
+        vsrc = st.radio("Video source", ["Example video", "Upload my own"], horizontal=True, key="vid_source")
+    else:
+        vsrc = "Upload my own"
+    if vsrc == "Example video":
+        vchoice = st.selectbox("Choose an example", [p.name for p in vid_examples])
+        if st.button("Run on this video"):
+            vid_path = str(EXAMPLES_DIR / vchoice)
+    else:
+        uploaded_vid = st.file_uploader("Upload video", type=["mp4", "mov", "avi"])
+        if uploaded_vid:
+            tfile = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+            tfile.write(uploaded_vid.read())
+            tfile.close()
+            vid_path = tmp_in = tfile.name
 
-        cap = cv2.VideoCapture(tfile.name)
+    if vid_path:
+        cap = cv2.VideoCapture(vid_path)
         fps = cap.get(cv2.CAP_PROP_FPS) or 25
         W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -154,7 +223,7 @@ with tab_vid:
             ret, frame = cap.read()
             if not ret:
                 break
-            out_rgb, data, _ = process_frame(frame, model)
+            out_rgb, data, _ = process_frame(frame, model, conf)
             for d in data:
                 d["frame_id"] = frame_id
             all_data.extend(data)
@@ -171,4 +240,5 @@ with tab_vid:
         json_str = json.dumps(all_data, indent=2, default=lambda x: int(x))
         st.download_button("Download JSON", json_str, "pruning_data.json", "application/json")
         st.markdown(f"**{len(all_data)} pruning points across {frame_id} frames**")
-        os.unlink(tfile.name)
+        if tmp_in:
+            os.unlink(tmp_in)
