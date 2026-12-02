@@ -1,5 +1,7 @@
 # Vineyard Pruning Point Detection
 
+**Live demo:** [vineyard-pruning-cv-project.streamlit.app](https://vineyard-pruning-cv-project-eap8wrjgsoqwxajnkbaksv.streamlit.app/) (Streamlit Community Cloud. If the app was idle it sleeps, so click "Yes, get this app back up!" and wait a minute or two)
+
 > **Status: work in progress.** The full pipeline works end to end on images and video.
 > Accuracy is limited by the amount of labeled data, and collecting more data is the next step.
 
